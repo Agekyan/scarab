@@ -80,6 +80,10 @@ typedef struct Pref_Stream_struct {
   uns num_tosend;
   uns num_tosend_vals[10];
 
+  Counter* custom_last_resolved;
+  uns8* custom_bad_windows;
+  uns8* custom_good_windows;
+
   HWP_Type type;
 
 } Pref_Stream;

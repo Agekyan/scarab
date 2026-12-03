@@ -158,6 +158,12 @@ void init_stream_core(HWP* hwp, Pref_Stream* pref_stream_core) {
     pref_stream_core[proc_id].num_tosend_vals[3] = 4;
     pref_stream_core[proc_id].num_tosend_vals[4] = 4;
     pref_stream_core[proc_id].num_tosend_vals[5] = 6;
+    if (PREF_STREAM_PER_CORE_ENABLE)
+      pref_stream_core[proc_id].custom_last_resolved = (Counter*)calloc(NUM_CORES, sizeof(Counter));
+    if (PREF_STREAM_PER_CORE_ENABLE) {
+      pref_stream_core[proc_id].custom_bad_windows = (uns8*)calloc(NUM_CORES, sizeof(uns8));
+      pref_stream_core[proc_id].custom_good_windows = (uns8*)calloc(NUM_CORES, sizeof(uns8));
+    }
   }
 
   if (!PREF_STREAM_PER_CORE_ENABLE) {
@@ -167,6 +173,9 @@ void init_stream_core(HWP* hwp, Pref_Stream* pref_stream_core) {
     memset(pref_stream_core[0].train_filter, 0, TRAIN_FILTER_SIZE * sizeof(Addr));
     pref_stream_core[0].train_filter_no = (int*)malloc(sizeof(int));
     *(pref_stream_core[0].train_filter_no) = 0;
+    pref_stream_core[0].custom_last_resolved = (Counter*)calloc(NUM_CORES, sizeof(Counter));
+    pref_stream_core[0].custom_bad_windows = (uns8*)calloc(NUM_CORES, sizeof(uns8));
+    pref_stream_core[0].custom_good_windows = (uns8*)calloc(NUM_CORES, sizeof(uns8));
 
     for (proc_id = 1; proc_id < NUM_CORES; proc_id++) {
       pref_stream_core[proc_id].stream = pref_stream_core[0].stream;
@@ -597,13 +606,64 @@ void pref_stream_throttle_fb(Pref_Stream* pref_stream, uns8 proc_id) {
   if (PREF_DHAL) {  // on pref_dhal, we update the dyn_degree based on sent pref
     pref_stream->distance = pref_stream->hwp_info->dyn_degree_core[proc_id];
   } else {
-    pref_get_degfb(proc_id, pref_stream->hwp_info->id);
+    HWP_Info* info = pref_stream->hwp_info;
+    Counter useful = PREF_UPDATE_INTERVAL != 0 ? info->useful_core[proc_id] : info->curr_useful_core[proc_id];
+    Counter unused = PREF_UPDATE_INTERVAL != 0 ? info->unused_core[proc_id] : info->curr_unused_core[proc_id];
+    Counter resolved = useful + unused;
+    Counter last_resolved = pref_stream->custom_last_resolved[proc_id];
+
+    if (resolved < last_resolved)
+      last_resolved = 0;
+
+    if (resolved >= 100 && resolved - last_resolved >= 256) {
+      float accuracy = pref_get_accuracy(proc_id, info->id);
+      float late_ratio = pref_get_timeliness(proc_id, info->id);
+
+      Flag bad_feedback = FALSE;
+      Flag good_feedback = FALSE;
+      if (PREF_UPDATE_INTERVAL == 2048) {
+        bad_feedback = accuracy < 0.45 && late_ratio > 0.05;
+        good_feedback = accuracy > 0.65 && late_ratio > 0.12;
+      } else if (PREF_UPDATE_INTERVAL == 4096) {
+        bad_feedback = accuracy < 0.35 && late_ratio > 0.08;
+        good_feedback = accuracy > 0.55 && late_ratio > 0.15;
+      } else if (PREF_UPDATE_INTERVAL >= 8192) {
+        bad_feedback = accuracy < 0.25 && late_ratio > 0.12;
+        good_feedback = accuracy > 0.70 && late_ratio > 0.20;
+      } else {
+        bad_feedback = accuracy < 0.35 && late_ratio > 0.08;
+        good_feedback = accuracy > 0.60 && late_ratio > 0.15;
+      }
+
+      if (bad_feedback) {
+        pref_stream->custom_bad_windows[proc_id]++;
+        pref_stream->custom_good_windows[proc_id] = 0;
+      } else if (good_feedback) {
+        pref_stream->custom_good_windows[proc_id]++;
+        pref_stream->custom_bad_windows[proc_id] = 0;
+      } else {
+        pref_stream->custom_bad_windows[proc_id] = 0;
+        pref_stream->custom_good_windows[proc_id] = 0;
+      }
+
+      if (pref_stream->custom_bad_windows[proc_id] >= 2) {
+        if (info->dyn_degree_core[proc_id] > 1)
+          info->dyn_degree_core[proc_id]--;
+        pref_stream->custom_bad_windows[proc_id] = 0;
+      } else if (pref_stream->custom_good_windows[proc_id] >= 2) {
+        if (info->dyn_degree_core[proc_id] < PREF_MAX_DEGFB)
+          info->dyn_degree_core[proc_id]++;
+        pref_stream->custom_good_windows[proc_id] = 0;
+      }
+
+      pref_stream->custom_last_resolved[proc_id] = resolved;
+    }
+
     ASSERTM(0,
-            pref_stream->hwp_info->dyn_degree_core[proc_id] >= 0 &&
-                pref_stream->hwp_info->dyn_degree_core[proc_id] <= PREF_MAX_DEGFB,
+            info->dyn_degree_core[proc_id] >= 0 && info->dyn_degree_core[proc_id] <= PREF_MAX_DEGFB,
             "Degree: %i\n", pref_stream->hwp_info->dyn_degree_core[proc_id]);
-    pref_stream->distance = pref_stream->pref_degree_vals[pref_stream->hwp_info->dyn_degree_core[proc_id]];
-    pref_stream->num_tosend = pref_stream->num_tosend_vals[pref_stream->hwp_info->dyn_degree_core[proc_id]];
+    pref_stream->distance = pref_stream->pref_degree_vals[info->dyn_degree_core[proc_id]];
+    pref_stream->num_tosend = pref_stream->num_tosend_vals[info->dyn_degree_core[proc_id]];
   }
 }
 
